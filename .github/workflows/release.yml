@@ -1,0 +1,133 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+    branches:
+      - main
+    paths:
+      - 'VERSION'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '릴리즈할 버전 (비우면 VERSION 파일 값, 예: 1.0.1)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine version and tag
+        id: ver
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.version }}" ]; then
+            V="${{ inputs.version }}"
+          elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            V="${GITHUB_REF_NAME#v}"
+          else
+            V="$(tr -d ' \t\r\n' < VERSION)"
+          fi
+          if ! printf '%s' "$V" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+            echo "::error::버전 형식이 올바르지 않습니다: '$V' (예: 1.0.0)"
+            exit 1
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "tag=v$V"     >> "$GITHUB_OUTPUT"
+          echo "릴리즈 버전: v$V"
+
+      - name: Validate bundle
+        run: |
+          set -euo pipefail
+          test -f index.html || { echo "::error::index.html 이 없습니다"; exit 1; }
+          grep -qi '<!doctype html' index.html || { echo "::error::index.html 이 HTML 문서가 아닙니다"; exit 1; }
+          if grep -qiE 'pickle://|href="prompt:' index.html; then
+            echo "::error::앱 내부 전용 링크가 남아 있습니다"
+            exit 1
+          fi
+          echo "index.html 검사 통과 ($(wc -c < index.html) bytes)"
+
+      - name: Ensure tag exists
+        id: tag
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.ver.outputs.tag }}"
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "tag_exists=true" >> "$GITHUB_OUTPUT"
+            echo "태그 $TAG 이미 존재"
+          else
+            echo "tag_exists=false" >> "$GITHUB_OUTPUT"
+            echo "태그 $TAG 생성 예정"
+          fi
+
+      - name: Create and push tag
+        if: steps.tag.outputs.tag_exists == 'false'
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.ver.outputs.tag }}"
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "$TAG"
+          git push origin "refs/tags/$TAG"
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.ver.outputs.tag }}"
+          NAME="$(basename "$GITHUB_REPOSITORY")"
+          mkdir -p dist
+          cp index.html dist/index.html
+          ( cd dist && zip -9 "$NAME-$TAG.zip" index.html )
+          cp index.html "dist/$NAME-$TAG.html"
+          ls -l dist
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.ver.outputs.tag }}"
+          VERSION="${{ steps.ver.outputs.version }}"
+          NAME="$(basename "$GITHUB_REPOSITORY")"
+          {
+            echo "자동 릴리즈 $TAG"
+            echo ""
+            echo "- index.html — 단일 파일 웹앱 (파일을 열거나 정적 호스팅에 올려 사용)"
+            echo "- $NAME-$TAG.zip — 배포용 묶음"
+            echo ""
+            echo "VERSION: $VERSION"
+          } > notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "기존 릴리즈 $TAG 에 자산을 갱신합니다"
+            gh release upload "$TAG" "dist/$NAME-$TAG.zip" "dist/$NAME-$TAG.html" --clobber
+          else
+            gh release create "$TAG" \
+              "dist/$NAME-$TAG.zip" "dist/$NAME-$TAG.html" \
+              --title "$TAG" \
+              --target "$GITHUB_SHA" \
+              --notes-file notes.md
+          fi
+
+      - name: Summary
+        run: |
+          {
+            echo "### 릴리즈 완료: ${{ steps.ver.outputs.tag }}"
+            echo ""
+            echo "- 저장소: \`$GITHUB_REPOSITORY\`"
+            echo "- 자산: \`$(basename "$GITHUB_REPOSITORY")-${{ steps.ver.outputs.tag }}.zip\`, \`.html\`"
+            echo "- 태그: \`${{ steps.ver.outputs.tag }}\` (기존 태그 여부: ${{ steps.tag.outputs.tag_exists }})"
+          } >> "$GITHUB_STEP_SUMMARY"
