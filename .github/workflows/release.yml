@@ -122,6 +122,49 @@ jobs:
               --notes-file notes.md
           fi
 
+      - name: Check blog deploy key
+        id: blogkey
+        env:
+          BLOG_DEPLOY_KEY: ${{ secrets.BLOG_DEPLOY_KEY }}
+        run: |
+          if [ -n "$BLOG_DEPLOY_KEY" ]; then echo "has=true" >> "$GITHUB_OUTPUT"; else echo "has=false" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Checkout blog repo
+        if: steps.blogkey.outputs.has == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: codex-devlab/codex-devlab.github.io
+          ref: main
+          path: _blog
+          ssh-key: ${{ secrets.BLOG_DEPLOY_KEY }}
+
+      - name: Publish to blog (/<repo>/)
+        if: steps.blogkey.outputs.has == 'true'
+        run: |
+          set -euo pipefail
+          NAME="$(basename "$GITHUB_REPOSITORY")"
+          TAG="${{ steps.ver.outputs.tag }}"
+          mkdir -p "_blog/static/apps/$NAME"
+          cp index.html "_blog/static/apps/$NAME/index.html"
+          cd _blog
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "static/apps/$NAME/index.html"
+          if git diff --cached --quiet; then
+            echo "블로그의 $NAME 가 이미 최신입니다"
+            exit 0
+          fi
+          git commit -m "app: $NAME $TAG 배포" -m "Source: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG"
+          for i in 1 2 3; do
+            if git push origin HEAD:main; then echo "블로그에 푸시 완료"; exit 0; fi
+            git pull --rebase origin main
+          done
+          echo "::error::블로그 레포 푸시 실패"; exit 1
+
+      - name: Skip blog publish (no BLOG_DEPLOY_KEY)
+        if: steps.blogkey.outputs.has != 'true'
+        run: echo "::warning::BLOG_DEPLOY_KEY 시크릿이 없어 블로그 배포를 건너뜁니다"
+
       - name: Summary
         run: |
           {
